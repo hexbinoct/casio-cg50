@@ -238,13 +238,136 @@ func (c *CPU) run(stop uint64, dirty *bool) {
 		if c.ubcOn {
 			c.stepUBC()
 		} else if c.mem.mmuAt {
-			c.stepMMU()
+			c.runMMU(stop, dirty) // counts its own cycles
+			continue
 		} else {
 			op := c.mem.fetch16(c.pc)
 			c.pc += 2
 			c.execute(op)
 		}
 		c.cycles++
+	}
+}
+
+// mmuSnap is the state runMMU rolls an instruction back to when it takes an MMU exception
+// (the registers stepMMU saves).
+type mmuSnap struct {
+	pc                                   uint32
+	r                                    [16]uint32
+	rb                                   [8]uint32
+	pr, sr, gbr, mach, macl, fpul, fpscr uint32
+}
+
+// regOnly is a bitset of the opcodes that touch no memory and are not delayed branches (their
+// delay slot could): they cannot take an MMU exception once fetched, so runMMU skips saving
+// the registers for them. TestRegOnlyOpsTouchNoMemory checks every one of them.
+var regOnly = func() (t [1 << 16 / 64]uint64) {
+	for op := 0; op < 1<<16; op++ {
+		hi, d4, d8 := op>>12, op&0xF, op&0xFF
+		ok := false
+		switch hi {
+		case 0x3, 0x7, 0xE, 0xF: // arithmetic, add #imm, mov #imm, the FPU stub
+			ok = true
+		case 0x2: // div0s, tst, and, xor, or, cmp/str, xtrct, mulu.w, muls.w
+			ok = d4 >= 0x7
+		case 0x6: // mov, not, swap, negc, neg, extu, exts
+			ok = d4 == 0x3 || d4 >= 0x7
+		case 0x4: // shifts, rotates, dt, cmp/pz, cmp/pl, shad, shld
+			switch d8 {
+			case 0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x10, 0x11, 0x15, 0x18, 0x19,
+				0x20, 0x21, 0x24, 0x25, 0x28, 0x29:
+				ok = true
+			}
+			ok = ok || d4 == 0xC || d4 == 0xD
+		case 0x0:
+			switch d8 {
+			case 0x02, 0x12, 0x22, 0x32, 0x42, 0x0A, 0x1A, 0x2A, 0x29: // stc / sts / movt
+				ok = true
+			}
+			ok = ok || d4 == 0x7 || op == 0x0008 || op == 0x0009 || op == 0x0018 ||
+				op == 0x0019 || op == 0x0028 || op == 0x0048 || op == 0x0058
+		case 0x8: // cmp/eq #imm, bt, bf (not delayed)
+			ok = op>>8 == 0x88 || op>>8 == 0x89 || op>>8 == 0x8B
+		case 0xC: // mova, tst/and/xor/or #imm,R0
+			ok = op>>8 >= 0xC7 && op>>8 <= 0xCB
+		}
+		if ok {
+			t[op>>6] |= 1 << (op & 63)
+		}
+	}
+	return
+}()
+
+// runMMU is repeated stepMMU + cycles++ (what run does for one instruction with the MMU on)
+// for as long as run would take that path again without doing anything else first: before
+// stop, no MMIO write, awake, no interrupt request, not at the HLE address, the UBC off and
+// the MMU still on. One deferred recover covers the whole run instead of one per instruction;
+// the instruction that faults is rolled back exactly as stepMMU does, counted, and ends the run.
+// A fault in the fetch itself has nothing to roll back. Instruction fetches from one 1 KB
+// granule of flash or RAM read it directly while its cached translation (mmu.tc) stays valid.
+func (c *CPU) runMMU(stop uint64, dirty *bool) {
+	var s mmuSnap
+	fetching := false
+	defer func() {
+		if x := recover(); x != nil {
+			f, ok := x.(mmuFault)
+			if !ok {
+				panic(x)
+			}
+			if !fetching {
+				c.r, c.rbank1 = s.r, s.rb
+				c.pr, c.sr, c.gbr, c.mach, c.macl, c.fpul, c.fpscr = s.pr, s.sr, s.gbr, s.mach, s.macl, s.fpul, s.fpscr
+			}
+			c.inSlot, c.excTaken, c.ldst = false, false, false
+			c.mem.mmu.raise(c, f, s.pc)
+			c.faulted = true
+			c.cycles++
+		}
+	}()
+	mem, mmu := c.mem, c.mem.mmu
+	var (
+		fKey, fGen uint32 // the granule fBuf holds (VA>>10 | MD<<30 | 1<<31) and mmu.gen then
+		fBuf       []byte
+		fIdx       int // its UTLB entry (xlate's `last` after the fetch)
+		fFlash     bool
+	)
+	for {
+		s.pc = c.pc
+		var op uint32
+		key := c.pc>>10 | c.sr&srMD | 1<<31 // srMD is bit 30, above VA>>10
+		if key == fKey && mmu.gen == fGen && (!fFlash || mem.eraseBusy == 0) && c.pc < 0x80000000 {
+			o := c.pc & 0x3FF
+			op = uint32(fBuf[o])<<8 | uint32(fBuf[o+1])
+			mmu.last = fIdx
+		} else {
+			fetching = true
+			op = mem.fetch16(c.pc)
+			fetching = false
+			fKey = 0
+			if c.pc < 0x80000000 { // P0/U0: the only translated fetches (P3 is not code)
+				p := int((c.sr & srMD) >> 30)
+				e := &mmu.tc[p][(c.pc>>10)&(tcSize-1)]
+				if e.key == c.pc>>10|1<<31 && e.gen == mmu.gen && e.rd {
+					switch pa := e.pa; {
+					case pa+0x400 <= FlashMutTop && mem.flashRdHook == nil:
+						fKey, fGen, fBuf, fIdx, fFlash = key, mmu.gen, mem.flash[pa:pa+0x400], int(e.idx), true
+					case pa >= DramBase && pa+0x400 <= DramBase+DramSize && mem.rdPC == nil && mem.accHook == nil:
+						fKey, fGen, fBuf, fIdx, fFlash = key, mmu.gen, mem.dram[pa-DramBase:pa-DramBase+0x400], int(e.idx), false
+					}
+				}
+			}
+		}
+		if regOnly[op>>6]>>(op&63)&1 == 0 {
+			s.r, s.rb = c.r, c.rbank1
+			s.pr, s.sr, s.gbr, s.mach, s.macl, s.fpul, s.fpscr = c.pr, c.sr, c.gbr, c.mach, c.macl, c.fpul, c.fpscr
+		}
+		c.pc += 2
+		c.execute(op)
+		c.cycles++
+		if c.cycles >= stop || *dirty || c.sleeping || len(c.pending) != 0 || c.pc == c.hlePC ||
+			c.ubcOn || !c.mem.mmuAt {
+			return
+		}
 	}
 }
 

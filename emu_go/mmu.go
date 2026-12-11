@@ -75,6 +75,70 @@ type ccn struct {
 	at   bool    // MMUCR.AT: translation enabled
 	last int     // index of the last UTLB hit (lookup fast path)
 	mem  *Memory // mirrors `at` into mem.mmuAt (one field test on the hot path)
+
+	// tc caches translate's results per 1 KB granule (the smallest page), one table per
+	// privilege (SR.MD); xlate is the lookup. An entry is only made for a granule exactly one
+	// UTLB entry matches, so the result never depends on `last`, and it is dropped (gen++) by
+	// everything translate depends on: a write to MMUCR (SV, TI, AT) or to PTEH's ASID, ldtlb,
+	// a write to the memory-mapped UTLB arrays, a state restore. (An exception entry writes
+	// PTEH's VPN only.)
+	tc  [2][tcSize]tcEntry
+	gen uint32
+}
+
+const tcSize = 512 // granules per table (direct-mapped by VA bits 18:10)
+
+type tcEntry struct {
+	key, gen, pa uint32 // key = VA>>10 | 1<<31 (0 = empty); pa = the granule's physical base
+	idx          uint8  // the matching UTLB entry (translate's `last` after a hit)
+	rd, wr       bool   // a read / a write passes the protection and dirty checks
+}
+
+// flushTC drops every cached translation.
+func (c *ccn) flushTC() {
+	c.gen++
+	if c.gen == 0 { // wrapped: old entries could match again
+		c.tc = [2][tcSize]tcEntry{}
+	}
+}
+
+// xlate is translate with a cache in front: the same result, the same `last`, the same
+// exceptions (a miss, a violation or an uncached granule takes translate itself).
+func (c *ccn) xlate(va uint32, write, md bool) uint32 {
+	p := 0
+	if md {
+		p = 1
+	}
+	e := &c.tc[p][(va>>10)&(tcSize-1)]
+	if e.key == va>>10|1<<31 && e.gen == c.gen && (write && e.wr || !write && e.rd) {
+		c.last = int(e.idx)
+		return e.pa | va&0x3FF
+	}
+	pa := c.translate(va, write, md)
+	c.fillTC(e, va, md)
+	return pa
+}
+
+// fillTC makes the cache entry for va's granule if exactly one UTLB entry matches it.
+func (c *ccn) fillTC(e *tcEntry, va uint32, md bool) {
+	idx := -1
+	for i := range c.utlb {
+		if c.matches(&c.utlb[i], va, md) {
+			if idx >= 0 {
+				return // a multiple hit: leave it to translate every time
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	u := &c.utlb[idx]
+	pr, m := u.pr(), u.mask()
+	e.key, e.gen, e.idx = va>>10|1<<31, c.gen, uint8(idx)
+	e.pa = (u.ppn()&^m | va&m) &^ 0x3FF
+	e.rd = md || pr >= 2
+	e.wr = !(md && pr == 0) && (md || pr == 3) && u.dirty()
 }
 
 func (c *ccn) setAT(on bool) {
@@ -114,6 +178,11 @@ func (c *ccn) write(va, size, val uint32) {
 		}
 		c.setAT(val&1 != 0)
 	}
+	// translate reads MMUCR (SV, AT; TI cleared the entries) and PTEH's ASID only; other
+	// registers (TEA, EXPEVT, INTEVT, ... written on every interrupt) leave the cache alone
+	if off == ccnMMUCR || off == ccnPTEH && (val^c.regs[ccnPTEH])&0xFF != 0 {
+		c.flushTC()
+	}
 	c.regs[off] = val
 }
 
@@ -124,6 +193,7 @@ func (c *ccn) ldtlb() {
 	e.vpn, e.asid = pteh&0xFFFFFC00, pteh&0xFF
 	e.data = c.regs[ccnPTEL] & 0x1FFFFDFF
 	e.ptea = c.regs[ccnPTEA]
+	c.flushTC()
 }
 
 func (c *ccn) matches(e *tlbEntry, va uint32, md bool) bool {
@@ -244,6 +314,7 @@ func (c *ccn) restoreState(m map[uint32]uint32) {
 	}
 	c.setAT(c.regs[ccnMMUCR]&1 != 0)
 	c.last = 0
+	c.flushTC()
 }
 
 // utlbArrays: the memory-mapped UTLB address array (0xF6000000) and data array 1
@@ -262,6 +333,7 @@ func (a *utlbArrays) read(va, size uint32) uint32 {
 }
 
 func (a *utlbArrays) write(va, size, val uint32) {
+	a.c.flushTC()
 	if va >= 0xF7000000 {
 		if va < 0xF7800000 { // data array 1 (0xF78..: data array 2 = PTEA, unused)
 			a.c.utlb[(va>>8)&0x3F].data = val & 0x1FFFFDFF

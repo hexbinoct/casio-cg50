@@ -9,7 +9,51 @@
   pending, so the next session can continue without being reminded.
 ============================================================================= -->
 
-> ## ⏯ RESUME HERE (last session end: 2026-12-04, cont.29 = c47-cg issue #3 fixed: syscall 0x1834 before the main menu; checked on OS 3.81)
+> ## ⏯ RESUME HERE (last session end: 2026-12-11, cont.30 = add-ins (C47) ran 7x slower per instruction than OS code; fixed)
+>
+> **The report:** C47.g3a feels much slower on the phone than on the real calculator.
+> **Cause (measured, `emu_go/c47_speed_probe_test.go` TestC47Speed):** every instruction of an
+> add-in runs with the MMU on, and that path cost ~7x the OS path: `ccn.translate` scanned the
+> 64-entry UTLB and did Go map lookups (MMUCR, PTEH) on every fetch and data access (63% of the
+> host time), and `stepMMU` saved all registers and set up a defer/recover per instruction.
+> On this cloud x86 host: OS code ~97 M instr/s, C47 ~14 M/s. The phone paces at 45 M/s
+> (Original), so it fell far behind on any add-in work.
+> **Fix (Go only, behaviour identical):**
+> - `mmu.go` **xlate**: a direct-mapped cache of translate's results per 1 KB granule and SR.MD,
+>   only for granules exactly one UTLB entry matches (so `last` and multi-hit behaviour stay
+>   translate's); dropped (gen++) by MMUCR writes, PTEH ASID changes, ldtlb, UTLB array writes,
+>   state restore. Writes of TEA/EXPEVT/INTEVT (every interrupt) don't drop it.
+> - `cpu.go` **runMMU**: run's MMU path, one deferred recover per run of instructions; no
+>   register save for the 24,487 register-only opcodes (`regOnly`, a fault there can only be in
+>   the fetch, which has nothing to roll back); instruction fetches straight from the 1 KB
+>   flash/RAM granule while its cached translation holds (hooks and a flash erase in progress
+>   take the old path). `stepMMU` (exact path, debugger, UBC) unchanged.
+> - Result: C47 ~72 M/s here (5x), digits and EXE at OS-code speed. **Proofs:** old vs new core
+>   end a whole C47 session (launch + 15 keys, ~1.5 G cycles) in bit-identical state (registers,
+>   cycles, DRAM hash, frame); TestScheduledStepMatchesExact (runMMU vs stepMMU on helomelo2);
+>   new `mmufast_test.go`: TestRegOnlyOpsTouchNoMemory (every regOnly opcode, MMU on, empty UTLB,
+>   all registers in P0: no access, no slot), TestXlateMatchesTranslate (400k random accesses,
+>   ldtlb, ASID changes, array writes, overlapping entries: same address/fault/`last`; it
+>   fails if a flush is removed). Full suite green.
+> **C47 itself (fxprgm/c47-cg, branch claude/friendly-wright-vvrx0h):** 98% of C47's time is its
+> own code; a digit key was 1.65 M instr, mostly `plat_flush` converting ~220 rows 1 bit ->
+> RGB565 at ~19 instr/pixel. Now: `showRow` marks a row only if its bits changed, `plat_flush`
+> converts 4 pixels per table lookup (32-bit stores); a digit is 0.8 M instr (2x, on the real
+> calculator too). Found on the way: **the OS draws its busy indicator straight on the panel**
+> (0x8005584C, panel x ~372-383, rows ~2-19) while it has the CPU, e.g. during C47's file calls
+> (gint world switch): C47 now marks the whole view for redraw after each file call. Checked:
+> 106 PC-build screenshots identical, panel == VRAM after every push, TestC47 (README graph
+> script, MENU, relaunch) and TestC47Suspend frames identical to the old build.
+> **Open:** (1) phone numbers: rebuild the APK, compare C47 on the phone with the calculator
+> (logcat `emu:` lines: executed vs emulated, drops). (2) The 45 M "Original" time base was
+> calibrated on the OS menu (uncached VRAM writes, flash fetches); add-in code running from cache
+> is probably faster on the real CPU, so even a phone that keeps up may run C47 slower than the
+> calculator: time the same C47 work on both (stopwatch, or C47's TICKS) before changing it; a
+> cost model per memory region would be the faithful fix. (3) The interpreter itself (decode,
+> Read/Write dispatch) is now the cost for everything. (4) C47: `bitblt24` (DMCP layer) is 41% of
+> what's left of a digit key: C47 draws many single pixels through it.
+>
+> ## ⏯ (prev) RESUME HERE (last session end: 2026-12-04, cont.29 = c47-cg issue #3 fixed: syscall 0x1834 before the main menu; checked on OS 3.81)
 >
 > **The fix (c47-cg `src/plat_gint.c`, branch `claude/c47-cg-issue-3-agy7o1`, not merged yet):**
 > `plat_os_menu` runs, inside its world switch, **syscall 0x1834** and then `gint_osmenu_native()`.

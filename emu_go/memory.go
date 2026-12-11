@@ -219,7 +219,7 @@ func (m *Memory) Read(va, size uint32) uint32 {
 		return m.opRead(va, size)
 	}
 	if m.translated(va) {
-		va = 0xA0000000 | m.mmu.translate(va, false, m.priv())
+		va = 0xA0000000 | m.mmu.xlate(va, false, m.priv())
 	}
 	if va >= 0xE0000000 {
 		if m.accHook != nil {
@@ -287,7 +287,7 @@ func (m *Memory) Write(va, size, val uint32) {
 		return
 	}
 	if m.translated(va) {
-		va = 0xA0000000 | m.mmu.translate(va, true, m.priv())
+		va = 0xA0000000 | m.mmu.xlate(va, true, m.priv())
 	}
 	mask := (uint32(1) << (size * 8)) - 1
 	if size == 4 {
